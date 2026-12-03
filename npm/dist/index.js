@@ -1,19 +1,12 @@
-import { createRequire } from "node:module";
-import path from "node:path";
+import { loadWasmModule, loadNativeAddon, getSubstrate } from "@tty-pt/stele";
 
-let nativeBinding = null;
-try {
-  const req = createRequire(import.meta.url);
-  try {
-    nativeBinding = req("../build/Release/xylem_node.node");
-  } catch {}
-  if (!nativeBinding) {
-    try {
-      nativeBinding = req(path.join(process.cwd(), "build/Release/xylem_node.node"));
-    } catch {}
-  }
-} catch {
-  // In-memory fallback
+const nativeBinding = loadNativeAddon(import.meta.url, "xylem");
+let wasmInstance = null;
+
+export function getXylemWasm() {
+  if (wasmInstance) return wasmInstance;
+  wasmInstance = loadWasmModule(new URL("./xylem.wasm", import.meta.url));
+  return wasmInstance;
 }
 
 export class XylemBus {
@@ -21,9 +14,22 @@ export class XylemBus {
     this._hooks = new Map();
   }
 
-  register(name, listener) {
-    if (nativeBinding && nativeBinding.registerHook) {
+  register(name, listener, options = {}) {
+    if (!options.wasm && nativeBinding && nativeBinding.registerHook) {
       nativeBinding.registerHook(name);
+    } else {
+      const wasm = getXylemWasm();
+      if (wasm && wasm.exports.xy_areg) {
+        const substrate = getSubstrate();
+        substrate.withString(name, (ptr) => {
+          const adapterPtr = substrate.calloc(1, 32);
+          try {
+            wasm.exports.xy_areg(ptr, adapterPtr);
+          } finally {
+            substrate.free(adapterPtr);
+          }
+        });
+      }
     }
     if (!this._hooks.has(name)) {
       this._hooks.set(name, []);
@@ -75,5 +81,8 @@ export function version() {
   if (nativeBinding && nativeBinding.version) {
     return nativeBinding.version();
   }
-  return "0.1.0";
+  return "1.7.1";
 }
+
+export { createXylemBridge } from "./bridge.js";
+

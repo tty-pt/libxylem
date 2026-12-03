@@ -157,6 +157,18 @@ typedef struct xy_mod_entry {
      * for removal */
     char *mod_key;
     char *tmp_load_path;
+
+    /* In-memory module fields (NULL/0 for dlopen-backed .so modules). */
+    uint8_t               is_mem_mod;
+    uintptr_t             mem_lo;
+    uintptr_t             mem_hi;
+    char                 *mem_name;
+    xy_mem_unload_fn_t   *mem_uninstall;
+    xy_mem_release_fn_t  *mem_release;
+    void                 *mem_ud;
+    void                (*mem_region_cleanup)(void *);
+    void               (**adapter_calls)(void *, void *, void *);
+    int                   adapter_calls_cap;
 } xy_mod_entry_t;
 
 /* -------------------------------------------------------------------------

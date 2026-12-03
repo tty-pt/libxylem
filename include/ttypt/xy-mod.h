@@ -10,11 +10,24 @@
  */
 
 #include "xy.h"
+#if defined(XY_STATIC_MOD)
+__attribute__((visibility("hidden"))) struct xy_ctx xy;
+#elif defined(XY_STATIC_MOD_AUX)
+extern struct xy_ctx xy;
+#else
 static struct xy_ctx xy;
+#endif
 
 struct xy_ctx;
 
-XY_MODULE_API __attribute__((weak)) struct xy_ctx *
+#ifdef _WIN32
+#define XY_MOD_WEAK_
+#else
+#define XY_MOD_WEAK_ __attribute__((weak))
+#endif
+
+#if !defined(XY_STATIC_MOD) && !defined(XY_STATIC_MOD_AUX) && !defined(XY_MOD_AUX)
+XY_MODULE_API XY_MOD_WEAK_ struct xy_ctx *
 get_xy_ptr(void)
 {
 	return &xy;
@@ -25,14 +38,32 @@ get_xy_ptr(void)
  * smaller and that write overruns it into adjacent BSS.  Exporting the ABI
  * descriptor lets the host refuse instead of corrupting memory; see
  * XY_CTX_ABI_VER in xy.h. */
-XY_MODULE_API __attribute__((weak)) uint64_t
+XY_MODULE_API XY_MOD_WEAK_ uint64_t
 xy_ctx_abi(void)
 {
 	return XY_CTX_ABI_DESC;
 }
+#elif defined(XY_STATIC_MOD)
+static int
+xy_static_bind_mod_ctx_(const xy_mem_reg_t *reg)
+{
+	return reg->bind_ctx(&xy, XY_CTX_ABI_DESC);
+}
 
-/* In module context, XY_CALL routes through the injected xy context so
- * dispatch goes through xy.call and uses the module's assigned region. */
+AUTO_INIT static void
+xy_static_set_ctx_binder_(void)
+{
+	xy_static_ctx_binder_ = xy_static_bind_mod_ctx_;
+}
+#endif
+
+/* In module context, XY_CALL and XY_DECL (__XY_DISPATCH) route through the
+ * injected xy context so dispatch goes through xy.call without needing a
+ * direct external xy_call symbol, preserving the module's assigned region. */
+#undef __XY_DISPATCH
+#define __XY_DISPATCH(retp, adapterp, argp) \
+	xy.call((retp), (adapterp), (argp))
+
 #undef XY_CALL
 #define XY_CALL(retp, fname, ...) { \
 	struct fname##_args args = { __VA_ARGS__ }; \
@@ -247,5 +278,37 @@ xy_mod_reload_(struct xy_ctx *_n, char *f)
 
 /** Typed pointer to the current region's state block. */
 #define XY_RS ((struct xy_rs_s *)xy.region_state)
+
+#ifdef XY_MEM_MODULE
+static inline UNUSED void *
+xy_mem_fn_box_(void (*fn)(void))
+{
+	void *p = NULL;
+	memcpy(&p, &fn, sizeof(p));
+	return p;
+}
+
+#define XY_MEM_ENTRY \
+	static int xy_mem_install_(const xy_mem_reg_t *xy_reg_); \
+	XY_MODULE_API int xy_install(const xy_mem_reg_t *xy_reg_) { \
+		if (!xy_reg_ || !xy_reg_->bind_ctx) \
+			return XY_ERR_INVALID; \
+		int xy_rc_ = xy_reg_->bind_ctx(&xy, XY_CTX_ABI_DESC); \
+		if (xy_rc_ != XY_OK) \
+			return xy_rc_; \
+		return xy_mem_install_(xy_reg_); \
+	} \
+	static int xy_mem_install_(const xy_mem_reg_t *xy_reg_)
+
+#define XY_MEM_EXPORT(fname) \
+	xy_reg_->bind_hook(XSTR(fname), &fname##_adapter, \
+	                   xy_mem_fn_box_((void (*)(void))(fname)))
+
+#define XY_MEM_ON_UNLOAD(fn) \
+	xy_reg_->set_unload((fn))
+
+#define XY_MEM_REGION_STATE(cleanup_fn) \
+	xy_reg_->set_region_state(sizeof(struct xy_rs_s), (cleanup_fn))
+#endif
 
 #endif

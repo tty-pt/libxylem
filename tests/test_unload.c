@@ -322,6 +322,89 @@ static void test_cascade_deep(void) {
 }
 
 /* -------------------------------------------------------------------------
+ * True unmap & dynamic-adapter (reg->call == NULL) safety after unload
+ *
+ * Verify that xy_unload() actually unmaps the shared object from the address
+ * space (RTLD_NOLOAD == NULL) and that an XY_DECL-style caller whose static
+ * adapter has call == NULL never dereferences a freed trampoline when:
+ *   1. one of two implementers unloads (trampoline transfers to survivor),
+ *   2. the last implementer unloads (returns XY_ERR_NOTFOUND safely), and
+ *   3. the module is loaded again repeatedly.
+ * ------------------------------------------------------------------------- */
+
+static void test_true_unmap_and_trampoline_transfer(void) {
+	xy_adapter_t decl_like = {
+		.name = "get_counter",
+		.arg_size = sizeof(struct get_counter_args),
+		.ret_size = sizeof(int),
+		.call = NULL,
+		.hook_id = -1,
+	};
+	struct get_counter_args args = { .dummy = 0 };
+	int v = 0;
+
+	/* Load first implementer, verify mapped (and release RTLD_NOLOAD ref!) */
+	assert(xy_load(MOD_PATH) == XY_OK);
+	void *h = dlopen(MOD_PATH ".so", RTLD_NOLOAD | RTLD_NOW);
+	assert(h != NULL);
+	dlclose(h);
+	assert(xy_call(&v, &decl_like, &args) == XY_OK);
+	assert(v == 1);
+
+	/* Load second implementer, then unload the first and confirm true unmap */
+	assert(xy_load(MOD_PATH2) == XY_OK);
+	assert(xy_unload(MOD_PATH) == XY_OK);
+	assert(dlopen(MOD_PATH ".so", RTLD_NOLOAD | RTLD_NOW) == NULL);
+
+	/* Dynamic caller must still dispatch cleanly to surviving MOD_PATH2 */
+	v = 0;
+	assert(xy_call(&v, &decl_like, &args) == XY_OK);
+	assert(v == 99);
+
+	/* Unload final implementer: must unmap and fail closed with NOTFOUND */
+	assert(xy_unload(MOD_PATH2) == XY_OK);
+	assert(dlopen(MOD_PATH2 ".so", RTLD_NOLOAD | RTLD_NOW) == NULL);
+	v = -1;
+	assert(xy_call(&v, &decl_like, &args) == XY_ERR_NOTFOUND);
+	assert(v == 0);
+
+	/* Module-only hook (ptr_len is NOT defined in this host binary):
+	 * unloading mod_ptr_args must release its trampoline before dlclose so
+	 * subsequent calls fail closed (no UAF/SIGSEGV), and reloading rebinds it. */
+	struct { const char *s; } plen_args = { .s = "xylem" };
+	xy_adapter_t mod_only = {
+		.name = "ptr_len",
+		.arg_size = sizeof(plen_args),
+		.ret_size = sizeof(int),
+		.call = NULL,
+		.hook_id = -1,
+	};
+	for (int i = 0; i < 10; i++) {
+		assert(xy_load("tests/mods/mod_ptr_args") == XY_OK);
+		v = 0;
+		assert(xy_call(&v, &mod_only, &plen_args) == XY_OK);
+		assert(v == 5);
+		assert(xy_unload("tests/mods/mod_ptr_args") == XY_OK);
+		assert(dlopen("tests/mods/mod_ptr_args.so", RTLD_NOLOAD | RTLD_NOW) == NULL);
+		v = -1;
+		assert(xy_call(&v, &mod_only, &plen_args) == XY_ERR_NOTFOUND);
+		assert(v == 0);
+	}
+
+	/* Repeated load -> dispatch -> unload -> verify unmapped cycle */
+	for (int i = 0; i < 10; i++) {
+		assert(xy_load(MOD_PATH) == XY_OK);
+		v = 0;
+		assert(xy_call(&v, &decl_like, &args) == XY_OK);
+		assert(v == 1); /* fresh .bss each load — proves physical unmap */
+		assert(xy_unload(MOD_PATH) == XY_OK);
+		assert(dlopen(MOD_PATH ".so", RTLD_NOLOAD | RTLD_NOW) == NULL);
+	}
+
+	printf("  test_true_unmap_and_trampoline_transfer: PASS\n");
+}
+
+/* -------------------------------------------------------------------------
  * Main
  * ------------------------------------------------------------------------- */
 
@@ -359,6 +442,9 @@ int main(void) {
 	xy_shutdown(); xy_init();
 
 	test_cascade_deep();
+	xy_shutdown(); xy_init();
+
+	test_true_unmap_and_trampoline_transfer();
 	xy_shutdown(); xy_init();
 
 	test_unload_wrong_region();

@@ -21,7 +21,7 @@ extern int xy_err_val;
 #include <stdio.h>
 #include <stdint.h>
 
-#include <ttypt/qsys.h>
+#include <ttypt/stele.h>
 #include <ttypt/corm.h>
 
 #include "papi.h"
@@ -35,16 +35,22 @@ extern int xy_err_val;
 #  define unlikely(x) __builtin_expect(!!(x), 0)
 #endif
 
+typedef struct {
+	char   name[64];
+	size_t arg_size;
+	size_t ret_size;
+	void (*call)(void *, void *, void *);
+} xy_hook_meta_t;
+
 typedef struct xy_runtime_s {
 	unsigned        mod_hd;
 	unsigned        mod_by_region_hd;
-	unsigned        sica_hd;
 	unsigned        path_intern_hd;
 	unsigned        region_hd;
 	unsigned        hook_id_hd;
 	int             xy_hook_id_counter;
-	xy_adapter_t **xy_adapter_by_id;
-	int             xy_adapter_by_id_cap;
+	xy_hook_meta_t *xy_hook_meta;
+	int             xy_hook_meta_cap;
 	uint32_t        xy_ptr_type;
 	uint32_t        xy_mod_entry_type;
 	uint32_t        xy_region_entry_type;
@@ -59,21 +65,20 @@ extern xy_runtime_t xy_rt;
 
 #define mod_hd                (xy_rt.mod_hd)
 #define mod_by_region_hd      (xy_rt.mod_by_region_hd)
-#define sica_hd               (xy_rt.sica_hd)
 #define path_intern_hd        (xy_rt.path_intern_hd)
 #define region_hd             (xy_rt.region_hd)
 #define hook_id_hd            (xy_rt.hook_id_hd)
-#define xy_hook_id_counter   (xy_rt.xy_hook_id_counter)
-#define xy_adapter_by_id     (xy_rt.xy_adapter_by_id)
-#define xy_adapter_by_id_cap (xy_rt.xy_adapter_by_id_cap)
-#define xy_ptr_type          (xy_rt.xy_ptr_type)
-#define xy_mod_entry_type    (xy_rt.xy_mod_entry_type)
-#define xy_region_entry_type (xy_rt.xy_region_entry_type)
-#define region_key_type      (xy_rt.region_key_type)
-#define xy_int_type          (xy_rt.xy_int_type)
+#define xy_hook_id_counter    (xy_rt.xy_hook_id_counter)
+#define xy_hook_meta          (xy_rt.xy_hook_meta)
+#define xy_hook_meta_cap      (xy_rt.xy_hook_meta_cap)
+#define xy_ptr_type           (xy_rt.xy_ptr_type)
+#define xy_mod_entry_type     (xy_rt.xy_mod_entry_type)
+#define xy_region_entry_type  (xy_rt.xy_region_entry_type)
+#define region_key_type       (xy_rt.region_key_type)
+#define xy_int_type           (xy_rt.xy_int_type)
 #define mod_key_type          (xy_rt.mod_key_type_id)
-#define xy_inited            (xy_rt.xy_inited)
-#define xy_mod_count         (xy_rt.xy_mod_count)
+#define xy_inited             (xy_rt.xy_inited)
+#define xy_mod_count          (xy_rt.xy_mod_count)
 
 typedef xy_t* (*get_xy_func_t)(void);
 
@@ -281,6 +286,7 @@ int _xy_claim_for_load(const char *caller, uint64_t parent_id, uint8_t parent_pl
  * correct for the module being called. */
 void _xy_init(void *ptr, const char *fname, uint64_t region_id);
 int fn_cache_prewarm(xy_mod_entry_t *me);
+void xy_hooks_release_module(const xy_mod_entry_t *me);
 int xy_runtime_ensure(void);
 
 #endif

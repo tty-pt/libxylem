@@ -10,7 +10,7 @@
 #ifndef _WIN32
 #include <dlfcn.h>	/* dladdr/Dl_info only — address→module introspection,
 			 * distinct from the dlopen/dlsym/dlclose/dlerror quad
-			 * that now goes through libqsys's portable wrappers. */
+			 * that now goes through libstele's portable wrappers. */
 /* <link.h> and dlinfo()/RTLD_DI_LINKMAP exist only on the ELF/BSD linkers.
  * macOS has no <link.h> and its dlfcn.h declares neither dlinfo() nor
  * RTLD_DI_LINKMAP; OpenBSD has no <link.h> either.  Both still give us
@@ -20,7 +20,7 @@
  * The platform list is spelled out instead of testing
  * #if defined(RTLD_DI_LINKMAP): glibc declares that as an enum member,
  * which the preprocessor never sees. */
-#if defined(__linux__) || defined(__FreeBSD__) || \
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__FreeBSD__) || \
     defined(__NetBSD__) || defined(__DragonFly__)
 #include <link.h>	/* struct link_map — only where dlinfo() exists */
 #define XY_HAVE_DLINFO 1
@@ -113,7 +113,7 @@ corm_ptr(const void *value)
 void *
 module_lookup_symbol_raw(void *handle, const char *symbol)
 {
-	return qsys_dlsym(handle, symbol);
+	return stl_dlsym(handle, symbol);
 }
 
 int
@@ -222,8 +222,30 @@ path_intern_free_all(void)
 {
 	if (!path_intern_hd)
 		return;
+	size_t cap = 16, n = 0;
+	char **ptrs = malloc(cap * sizeof(*ptrs));
+	unsigned c = corm_iter(path_intern_hd, NULL, 0);
+	const void *key, *value;
+	while (corm_next(&key, &value, c)) {
+		char *p = corm_ptr(value);
+		if (!p || !ptrs)
+			continue;
+		if (n == cap) {
+			size_t ncap = cap * 2;
+			char **tmp = realloc(ptrs, ncap * sizeof(*ptrs));
+			if (tmp) {
+				ptrs = tmp;
+				cap = ncap;
+			}
+		}
+		if (n < cap)
+			ptrs[n++] = p;
+	}
 	corm_close(path_intern_hd);
 	path_intern_hd = 0;
+	for (size_t i = 0; i < n; i++)
+		free(ptrs[i]);
+	free(ptrs);
 }
 
 /*
@@ -489,7 +511,7 @@ module_load_path(const char *fname)
 		return NULL;
 	memcpy(buf, fname, flen);
 	memcpy(buf + flen, ext, elen + 1);
-	char *resolved = qsys_realpath(buf, NULL);
+	char *resolved = stl_realpath(buf, NULL);
 	if (resolved) {
 		free(buf);
 		return resolved;
@@ -564,7 +586,7 @@ module_search_path_list(const char *list, const char *leaf, size_t leaflen)
 			memcpy(cand, p, dlen);
 			cand[dlen] = '/';
 			memcpy(cand + dlen + 1, leaf, leaflen);
-			resolved = qsys_realpath(cand, NULL);
+			resolved = stl_realpath(cand, NULL);
 			free(cand);
 			if (resolved)
 				return resolved;
@@ -772,7 +794,13 @@ module_same_file(const char *a, const char *b)
 int
 module_symbol_is_local(const xy_mod_entry_t *me, void *sym)
 {
-	if (!me || !me->handle || !sym)
+	if (!me || !sym)
+		return 0;
+	if (me->is_mem_mod) {
+		uintptr_t p = (uintptr_t)sym;
+		return me->mem_lo < me->mem_hi && p >= me->mem_lo && p < me->mem_hi;
+	}
+	if (!me->handle)
 		return 0;
 #ifdef _WIN32
 	return module_base_from_symbol(sym) == me->handle;
@@ -915,8 +943,12 @@ module_cleanup_region_state(xy_mod_entry_t *entry)
 
 	typedef void xy_region_cleanup_t(void *state);
 	xy_region_cleanup_t *cleanup_fn = NULL;
-	module_lookup_symbol_fn(entry->handle, "xy_region_cleanup",
-	                        &cleanup_fn, sizeof(cleanup_fn));
+	if (entry->is_mem_mod) {
+		cleanup_fn = entry->mem_region_cleanup;
+	} else if (entry->handle) {
+		module_lookup_symbol_fn(entry->handle, "xy_region_cleanup",
+		                        &cleanup_fn, sizeof(cleanup_fn));
+	}
 	if (cleanup_fn)
 		cleanup_fn(entry->region_state);
 	free(entry->region_state);
@@ -930,20 +962,39 @@ module_free_entry(xy_mod_entry_t *entry, int close_handle)
 {
 	void *handle;
 	char *tmp = NULL;
+	xy_mem_release_fn_t *mem_release = NULL;
+	void *mem_ud = NULL;
 
 	if (!entry)
 		return;
 
 	handle = entry->handle;
 	tmp = entry->tmp_load_path;
+	if (close_handle && entry->is_mem_mod) {
+		xy_mem_unload_fn_t *un = entry->mem_uninstall;
+		entry->mem_uninstall = NULL;
+		if (un) {
+			if (entry->ctx)
+				entry->ctx->region_state = entry->region_state;
+			(void)un();
+		}
+		mem_release = entry->mem_release;
+		mem_ud = entry->mem_ud;
+	}
+	if (close_handle && (handle || entry->is_mem_mod))
+		xy_hooks_release_module(entry);
 	module_cleanup_region_state(entry);
 	free(entry->fn_cache);
+	free(entry->adapter_calls);
 	free(entry->hook_impl_bits);
 	free(entry->mod_key);
+	free(entry->mem_name);
 	free(entry);
 
 	if (close_handle && handle)
-		qsys_dlclose(handle);
+		stl_dlclose(handle);
+	else if (close_handle && mem_release)
+		mem_release(mem_ud);
 	if (tmp) {
 		unlink(tmp);
 		free(tmp);
@@ -990,6 +1041,18 @@ mod_load_abort(xy_load_txn_t *tx, int err)
 		corm_del(mod_by_region_hd, &rk);
 		corm_del(mod_hd, tx->mod_entry->mod_key);
 	}
+	if (tx->handle) {
+		xy_mod_entry_t tmp_me;
+		const xy_mod_entry_t *me = tx->mod_entry;
+		if (!me) {
+			memset(&tmp_me, 0, sizeof(tmp_me));
+			tmp_me.handle = tx->handle;
+			tmp_me.load_path = tx->lookup.load_path;
+			tmp_me.tmp_load_path = tx->tmp_load_path;
+			me = &tmp_me;
+		}
+		xy_hooks_release_module(me);
+	}
 	if (tx->mod_entry) {
 		tmp = tx->mod_entry->tmp_load_path;
 		free(tx->mod_entry->fn_cache);
@@ -1012,7 +1075,7 @@ mod_load_abort(xy_load_txn_t *tx, int err)
 	}
 	module_lookup_result_free(&tx->lookup);
 	if (tx->handle) {
-		qsys_dlclose(tx->handle);
+		stl_dlclose(tx->handle);
 		tx->handle = NULL;
 	}
 	return err;
@@ -1029,7 +1092,7 @@ copy_one(const char *src, const char *tmpl_in, char **out_tmp)
 	if (strlen(tmpl_in) >= sizeof(tmpl))
 		return -1;
 	strcpy(tmpl, tmpl_in);
-	out_fd = qsys_mkstemps(tmpl, 3);
+	out_fd = stl_mkstemps(tmpl, 3);
 	if (out_fd < 0)
 		return -1;
 	in_fd = open(src, O_RDONLY | O_BINARY);
@@ -1056,7 +1119,7 @@ copy_one(const char *src, const char *tmpl_in, char **out_tmp)
 	if (fchmod(out_fd, 0755) != 0)
 		goto out;
 #endif
-	if (qsys_fsync(out_fd) != 0)
+	if (stl_fsync(out_fd) != 0)
 		goto out;
 #ifndef _WIN32
 	{
@@ -1122,11 +1185,32 @@ mod_load_open_handle(xy_load_txn_t *tx, char *fname)
 	if (!tx->lookup.load_path)
 		return XY_ERR_INVALID;
 
+	/* If an in-memory module is already registered under this name (or its
+	 * logical basename for path-qualified calls like "./mods/foo/foo") in
+	 * the target region, reuse it directly without touching dlopen()
+	 * (required for static / iOS builds where no .so exists on disk). */
+	if (!xy_reloading) {
+		if (tx->lookup.entry && tx->lookup.entry->is_mem_mod)
+			return XY_OK;
+		const char *slash = strrchr(fname, '/');
+		if (slash && slash[1]) {
+			xy_lookup_result_t base = module_lookup_from_fname(
+			        slash + 1, tx->inherited_region_id,
+			        tx->inherited_region_plen);
+			if (base.err == XY_OK && base.entry && base.entry->is_mem_mod) {
+				module_lookup_result_free(&tx->lookup);
+				tx->lookup = base;
+				return XY_OK;
+			}
+			module_lookup_result_free(&base);
+		}
+	}
+
 	if (xy_reloading && copy_to_tmp(tx->lookup.load_path, &tmp) == 0) {
-		tx->handle = qsys_dlopen(tmp, QSYS_RTLD_NODELETE);
+		tx->handle = stl_dlopen(tmp, 0);
 		if (!tx->handle) {
 			WARN("_mod_load failed loading '%s' (tmp %s): %s\n",
-			     fname, tmp, qsys_dlerror());
+			     fname, tmp, stl_dlerror());
 			unlink(tmp);
 			free(tmp);
 			module_lookup_result_free(&tx->lookup);
@@ -1134,9 +1218,9 @@ mod_load_open_handle(xy_load_txn_t *tx, char *fname)
 		}
 		tx->tmp_load_path = tmp;
 	} else {
-		tx->handle = qsys_dlopen(tx->lookup.load_path, QSYS_RTLD_NODELETE);
+		tx->handle = stl_dlopen(tx->lookup.load_path, 0);
 		if (!tx->handle) {
-			WARN("_mod_load failed loading '%s': %s\n", fname, qsys_dlerror());
+			WARN("_mod_load failed loading '%s': %s\n", fname, stl_dlerror());
 			module_lookup_result_free(&tx->lookup);
 			return XY_ERR_NOTFOUND;
 		}
@@ -1153,8 +1237,10 @@ mod_load_try_reuse_existing(xy_load_txn_t *tx)
 		return 0;
 
 	existing->refcount++;
-	qsys_dlclose(tx->handle);
-	tx->handle = NULL;
+	if (tx->handle) {
+		stl_dlclose(tx->handle);
+		tx->handle = NULL;
+	}
 	if (tx->tmp_load_path) {
 		unlink(tx->tmp_load_path);
 		free(tx->tmp_load_path);

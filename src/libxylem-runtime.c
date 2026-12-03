@@ -33,8 +33,6 @@ xy_runtime_bootstrap(void)
 	if (!xy_int_type)
 		xy_int_type = corm_reg(sizeof(int));
 
-	if (!sica_hd)
-		sica_hd = corm_open(NULL, NULL, CM_STR, xy_ptr_type, SICA_MASK, 0);
 	if (!hook_id_hd)
 		hook_id_hd = corm_open(NULL, NULL, CM_STR, xy_int_type, SICA_MASK, 0);
 	if (!path_intern_hd)
@@ -69,6 +67,51 @@ xy_runtime_bootstrap(void)
 static void
 xy_runtime_teardown(void)
 {
+	/* Run in-memory module unload callbacks while xy_inited == 1 and all
+	 * modules/regions are still live, so on_unload hooks can safely dispatch
+	 * into host/sibling hooks without re-entering xy_runtime_bootstrap(). */
+	if (mod_hd) {
+		typedef struct {
+			xy_mem_unload_fn_t *fn;
+			xy_mod_entry_t     *entry;
+		} xy_un_item_t;
+		xy_un_item_t *items = NULL;
+		size_t nitems = 0, cap = 0;
+
+		unsigned c = corm_iter(mod_hd, NULL, 0);
+		const void *key, *value;
+		while (corm_next(&key, &value, c)) {
+			xy_mod_entry_t *entry = corm_ptr(value);
+			if (!entry || !entry->is_mem_mod || !entry->mem_uninstall)
+				continue;
+			if (nitems == cap) {
+				size_t ncap = cap ? cap * 2 : 8;
+				xy_un_item_t *tmp = realloc(items, ncap * sizeof(*tmp));
+				if (!tmp)
+					break;
+				items = tmp;
+				cap = ncap;
+			}
+			items[nitems].fn = entry->mem_uninstall;
+			items[nitems].entry = entry;
+			entry->mem_uninstall = NULL;
+			nitems++;
+		}
+
+		uint64_t saved_rid = xy_current_region_id;
+		xy_region_entry_t *saved_re = xy_current_region_entry;
+		for (size_t i = 0; i < nitems; i++) {
+			xy_mod_entry_t *entry = items[i].entry;
+			if (entry->region_entry)
+				set_current_region(entry->region_id, entry->region_entry);
+			if (entry->ctx)
+				entry->ctx->region_state = entry->region_state;
+			(void)items[i].fn();
+		}
+		set_current_region(saved_rid, saved_re);
+		free(items);
+	}
+
 	xy_inited = 0;
 	if (mod_hd) {
 		unsigned c = corm_iter(mod_hd, NULL, 0);

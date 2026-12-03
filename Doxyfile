@@ -1,2 +1,2 @@
-@INCLUDE = ../mk/Doxyfile
+@INCLUDE = ../libstele/mk/Doxyfile
 PROJECT_NAME           = "libxylem"

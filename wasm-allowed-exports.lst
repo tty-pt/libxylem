@@ -1,0 +1,3 @@
+# Approved libxylem WASM ABI exports (passed to libstele wasm-audit.sh via --allow-exports)
+xy_install
+xy_uninstall

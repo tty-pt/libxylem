@@ -93,6 +93,12 @@ fn_cache_resolve(xy_mod_entry_t *me, int hook_id, const char *name)
 			return XY_FN_RESOLVE_OOM;
 	}
 
+	if (!me->handle) {
+		if (hook_id >= 0)
+			me->fn_cache[hook_id] = XY_FN_NOT_FOUND;
+		return NULL;
+	}
+
 	void *cb = module_lookup_symbol_raw(me->handle, name);
 	if (cb && !module_symbol_is_local(me, cb))
 		cb = NULL; /* visible through a DT_NEEDED dependency, not defined here */
@@ -296,13 +302,12 @@ xy_dispatch(void *retp, xy_adapter_t *reg, void *arg, int self_only)
 		}
 		hook_id = *(const int *)hid_v;
 		reg->hook_id = hook_id;
-		if (hook_id >= 0 && hook_id < xy_adapter_by_id_cap) {
-			const xy_adapter_t *canonical = xy_adapter_by_id[hook_id];
-			if (canonical && !dispatch_call) {
-				dispatch_call = canonical->call;
-				reg->call = canonical->call;
-				reg->ret_size = canonical->ret_size;
-				reg->arg_size = canonical->arg_size;
+		if (hook_id >= 0 && hook_id < xy_hook_meta_cap) {
+			const xy_hook_meta_t *meta = &xy_hook_meta[hook_id];
+			if (!dispatch_call) {
+				dispatch_call = meta->call;
+				reg->ret_size = meta->ret_size;
+				reg->arg_size = meta->arg_size;
 			}
 		}
 	}
@@ -312,11 +317,8 @@ xy_dispatch(void *retp, xy_adapter_t *reg, void *arg, int self_only)
 		goto fail;
 	}
 
-	if (unlikely(!dispatch_call && hook_id >= 0 && hook_id < xy_adapter_by_id_cap)) {
-		const xy_adapter_t *canonical = xy_adapter_by_id[hook_id];
-		if (canonical)
-			dispatch_call = canonical->call;
-	}
+	if (unlikely(!dispatch_call && hook_id >= 0 && hook_id < xy_hook_meta_cap))
+		dispatch_call = xy_hook_meta[hook_id].call;
 	if (unlikely(!dispatch_call)) {
 		ret = XY_ERR_NOTFOUND;
 		goto fail;
@@ -507,8 +509,63 @@ xy_call_self(void *retp, xy_adapter_t *reg, void *arg)
 }
 
 /* -------------------------------------------------------------------------
- * xy_areg
+ * xy_areg & module trampoline release
  * ------------------------------------------------------------------------- */
+
+void
+xy_hooks_release_module(const xy_mod_entry_t *me)
+{
+	if (!me || (!me->handle && !me->is_mem_mod))
+		return;
+
+	if (xy.adapter && module_symbol_is_local(me, xy.adapter))
+		xy.adapter = NULL;
+
+	int count = xy_hook_id_counter;
+	if (count > xy_hook_meta_cap)
+		count = xy_hook_meta_cap;
+
+	for (int i = 0; i < count; i++) {
+		xy_hook_meta_t *meta = &xy_hook_meta[i];
+		if (!meta->call)
+			continue;
+		if (!module_symbol_is_local(me, (void *)(uintptr_t)meta->call))
+			continue;
+
+		meta->call = NULL;
+
+		/* If another loaded module still implements this hook, transfer the
+		 * canonical trampoline before the unloading object is unmapped. */
+		if (xy_inited && mod_hd && meta->name[0]) {
+			char sym_name[80];
+			snprintf(sym_name, sizeof(sym_name), "%s_adapter_call", meta->name);
+			unsigned c = corm_iter(mod_hd, NULL, 0);
+			const void *k, *v;
+			while (corm_next(&k, &v, c)) {
+				xy_mod_entry_t *m = corm_ptr(v);
+				if (!m || m == me)
+					continue;
+				if (m->is_mem_mod) {
+					if (i < m->adapter_calls_cap && m->adapter_calls[i]) {
+						meta->call = m->adapter_calls[i];
+						break;
+					}
+					continue;
+				}
+				if (!m->handle)
+					continue;
+				void (*cb)(void *, void *, void *) = NULL;
+				if (module_lookup_symbol_fn(m->handle, sym_name,
+				                            &cb, sizeof(cb)) &&
+				    cb &&
+				    module_symbol_is_local(m, (void *)(uintptr_t)cb)) {
+					meta->call = cb;
+					break;
+				}
+			}
+		}
+	}
+}
 
 unsigned
 xy_areg(char *name, xy_adapter_t *adapter)
@@ -518,36 +575,51 @@ xy_areg(char *name, xy_adapter_t *adapter)
 		XY_SET_ERR(enter_ret);
 		return XY_INVALID;
 	}
+	if (!name || !adapter) {
+		XY_SET_ERR(XY_ERR_INVALID);
+		return XY_INVALID;
+	}
 	if (adapter->ret_size > XY_MAX_RET_SIZE) {
 		XY_SET_ERR(XY_ERR_TOOBIG);
 		return XY_INVALID;
 	}
-	const unsigned *existing = corm_get(sica_hd, name);
+	const void *existing = corm_get(hook_id_hd, name);
 	if (existing) {
-		unsigned id = *existing;
-	    return id;
+		int hook_id = *(const int *)existing;
+		adapter->hook_id = hook_id;
+		if (hook_id >= 0 && hook_id < xy_hook_meta_cap &&
+		    !xy_hook_meta[hook_id].call && adapter->call) {
+			xy_hook_meta[hook_id].call = adapter->call;
+		}
+		XY_SET_ERR(XY_OK);
+		return 0;
 	}
-	corm_put(sica_hd, name, &adapter);
 	/* Assign a monotonic hook ID for the fn_cache index */
 	int hook_id = xy_hook_id_counter++;
+	if (hook_id >= xy_hook_meta_cap) {
+		int new_cap = hook_id + 16;
+		xy_hook_meta_t *tmp = realloc(xy_hook_meta,
+		                              (size_t)new_cap * sizeof(xy_hook_meta_t));
+		if (unlikely(!tmp)) {
+			xy_hook_id_counter--;
+			XY_SET_ERR(XY_ERR_INVALID);
+			return XY_INVALID;
+		}
+		xy_hook_meta = tmp;
+		memset(xy_hook_meta + xy_hook_meta_cap, 0,
+		       (size_t)(new_cap - xy_hook_meta_cap) * sizeof(xy_hook_meta_t));
+		xy_hook_meta_cap = new_cap;
+	}
+	xy_hook_meta_t *meta = &xy_hook_meta[hook_id];
+	snprintf(meta->name, sizeof(meta->name), "%s", name);
+	meta->arg_size = adapter->arg_size;
+	meta->ret_size = adapter->ret_size;
+	meta->call     = adapter->call;
+
 	corm_put(hook_id_hd, name, &hook_id);
 	/* Write the ID back into the adapter so callers can skip the hash lookup */
 	adapter->hook_id = hook_id;
-	/* Grow adapter-by-id array and store pointer */
-	if (hook_id >= xy_adapter_by_id_cap) {
-		int new_cap = hook_id + 16;
-		xy_adapter_t **tmp = realloc(xy_adapter_by_id,
-		                              new_cap * sizeof(xy_adapter_t *));
-		if (unlikely(!tmp)) {
-			XY_SET_ERR(XY_ERR_INVALID);
-			return XY_ERR_INVALID;
-		}
-		xy_adapter_by_id = tmp;
-		memset(xy_adapter_by_id + xy_adapter_by_id_cap, 0,
-		       (new_cap - xy_adapter_by_id_cap) * sizeof(xy_adapter_t *));
-		xy_adapter_by_id_cap = new_cap;
-	}
-	xy_adapter_by_id[hook_id] = adapter;
+
 	/* T1.1: a new hook ID has been minted — eagerly resolve it in every
 	 * already-loaded module so the first dispatch finds it cached. */
 	if (mod_hd) {

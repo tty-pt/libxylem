@@ -73,10 +73,13 @@ static void test_stale_ctx_is_refused(void)
 
 static void test_stale_ctx_memory_intact(void)
 {
-	/* Read the canaries out of the loaded module.  A handle is obtained with
-	 * RTLD_NOLOAD because xy_load refused the module: it is mapped and its
-	 * .bss initialised, but never bound. */
-	void *h = dlopen(MOD_STALE ".so", RTLD_NOLOAD | RTLD_NOW);
+	/* A refused module must not stay leaked in the address space. */
+	assert(dlopen(MOD_STALE ".so", RTLD_NOLOAD | RTLD_NOW) == NULL);
+
+	/* Pin the fixture with our own dlopen handle so its .bss stays mapped
+	 * across xy_load(MOD_STALE), prime the canaries, attempt xy_load, and
+	 * verify the refused load left every canary word untouched. */
+	void *h = dlopen(MOD_STALE ".so", RTLD_NOW);
 	/* POSIX guarantees this conversion; -Wpedantic objects to the spelling. */
 	void *(*get_xy)(void) = NULL;
 	uintptr_t (*canary_off)(void) = NULL;
@@ -95,10 +98,12 @@ static void test_stale_ctx_memory_intact(void)
 	*(void **)(&canary_value)    = dlsym(h, "xy_ctx_canary_value");
 	assert(get_xy && canary_off && declared_size && canary_words && canary_value);
 
-	ctx     = (char *)get_xy();   /* also primes the canaries */
+	ctx     = (char *)get_xy();   /* primes the canaries before xy_load */
 	stale   = (size_t)declared_size();
 	nwords  = (size_t)canary_words();
 	canary  = (uint64_t *)(ctx + canary_off());
+
+	assert(xy_load(MOD_STALE) == XY_ERR_ABI);
 
 	/* The assertion that makes this test mean anything.  Without it the
 	 * canary could sit in a different section from the context, be checked
@@ -125,6 +130,7 @@ static void test_stale_ctx_memory_intact(void)
 	 * holding the addresses of whichever functions the new generation added. */
 	for (size_t i = 0; i < nwords; i++)
 		assert(canary[i] == canary_value((unsigned)i));
+	dlclose(h);
 	printf("ok  canaries past the stale context intact (%zu word(s)) "
 	       "- no %zu-byte overrun\n",
 	       nwords, sizeof(struct xy_ctx) - stale);

@@ -1,360 +1,89 @@
 all := libxylem
-LDLIBS-libxylem := -lqsys -lcorm
+LDLIBS-libxylem := -lstele -lcorm
 libxylem-obj-y := src/libxylem-module.o src/libxylem-dispatch.o src/libxylem-runtime.o
-LDLIBS-libxylem-watch := -lxylem -lqsys -lcorm -lpthread
+LDLIBS-libxylem-watch := -lxylem -lstele -lcorm -lpthread
 
-include ../mk/include.mk
-
-objects-set.mk: Makefile
+WASM_SRCS := src/libxylem-wasm.c
+WASM_GLOBAL_BASE := 983040
+WASM_EXPORTS := xy_areg xy_errno xy_strerror
 
 TEST_DIR := tests
-TEST_CFLAGS := -Iinclude -pthread
+TEST_SIMPLE_NAMES := test_core test_errors test_macros test_main test_deps \
+	test_objectpath test_auto_init test_multi_call test_get test_unload \
+	test_region_state test_region_identity test_ctx_abi test_claim_at \
+	test_ptr_args test_xy_last_dispatch test_mem_mod
+TESTS := ${TEST_SIMPLE_NAMES:%=${TEST_DIR}/%}
+TEST_DEPS :=
+TEST_CFLAGS := -Iinclude -Itests -pthread
 TEST_LDFLAGS := -pthread
-
-${TEST_DIR}:
-	@mkdir -p ${TEST_DIR}/mods 2>/dev/null || true
-
-${TEST_DIR}/test_core${EXE}: ${TEST_DIR} ${TEST_DIR}/test_core.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_core.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_errors${EXE}: ${TEST_DIR} ${TEST_DIR}/test_errors.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_errors.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-
-${TEST_DIR}/test_macros${EXE}: ${TEST_DIR} ${TEST_DIR}/test_macros.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_macros.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_main${EXE}: ${TEST_DIR} ${TEST_DIR}/test_main.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_main.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/test_deps${EXE}: ${TEST_DIR} ${TEST_DIR}/test_deps.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_deps.c ${CFLAGS} ${TEST_CFLAGS} -Itests \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_objectpath${EXE}: ${TEST_DIR} ${TEST_DIR}/test_objectpath.c \
-		${TEST_DIR}/mods/mod_basic.${SO} ${TEST_DIR}/mods/mod_multi.${SO} lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_objectpath.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_auto_init${EXE}: ${TEST_DIR} ${TEST_DIR}/test_auto_init.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_auto_init.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_multi_call${EXE}: ${TEST_DIR} ${TEST_DIR}/test_multi_call.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_multi_call.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_get${EXE}: ${TEST_DIR} ${TEST_DIR}/test_get.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_get.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_xy_last_dispatch${EXE}: ${TEST_DIR} ${TEST_DIR}/test_xy_last_dispatch.c \
-		${TEST_DIR}/mods/mod_xylast_inner.${SO} ${TEST_DIR}/mods/mod_xylast_first.${SO} \
-		${TEST_DIR}/mods/mod_xylast_second.${SO} ${TEST_DIR}/mods/mod_xylast_third.${SO} \
-		lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_xy_last_dispatch.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-# CP-3 gate fixtures: each claims bits out of the region it is loaded into,
-# building the (0,0) -> (0,16) -> (0,17) -> (0,64) chain in tests/test_region_identity.c
-# Context-ABI gate fixtures. mod_stale_ctx declares a pre-CP-3 144-byte context,
-# mod_no_abi a correct one with no handshake at all; both must be refused by
-# tests/test_ctx_abi.c without the host overrunning them.
-${TEST_DIR}/mods/mod_stale_ctx.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_stale_ctx.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_stale_ctx.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_no_abi.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_no_abi.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_no_abi.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ca_root.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ca_root.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ca_root.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ca_p1.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ca_p1.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ca_p1.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ca_p1child.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ca_p1child.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ca_p1child.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ca_p2.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ca_p2.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ca_p2.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_regionid_a.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_regionid_a.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_regionid_a.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_regionid_b.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_regionid_b.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_regionid_b.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_regionid_c.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_regionid_c.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_regionid_c.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_xylast_inner.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_xylast_inner.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_xylast_inner.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_xylast_first.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_xylast_first.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_xylast_first.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_xylast_second.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_xylast_second.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_xylast_second.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_xylast_third.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_xylast_third.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_xylast_third.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/test_mod.${SO}: ${TEST_DIR} ${TEST_DIR}/test_mod.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_mod.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_basic.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_basic.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_basic.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_multi.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_multi.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_multi.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_void.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_void.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_void.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_bare.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_bare.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_bare.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_dep_provider.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_dep_provider.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_dep_provider.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_dep_consumer.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_dep_consumer.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_dep_consumer.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_auto.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_auto.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_auto.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_adder.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_adder.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_adder.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_multiplier.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_multiplier.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_multiplier.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-
-
-
-
-
-${TEST_DIR}/mods/mod_unload.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_unload.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_unload.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_unload2.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_unload2.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_unload2.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_cascade_child.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_cascade_child.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_cascade_child.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_cascade_parent.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_cascade_parent.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_cascade_parent.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_claim_simple.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_claim_simple.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_claim_simple.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_cascade_deep_a.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_cascade_deep_a.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_cascade_deep_a.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_cascade_deep_b.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_cascade_deep_b.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_cascade_deep_b.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_cascade_deep_c.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_cascade_deep_c.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_cascade_deep_c.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_region_state.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_region_state.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_region_state.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ptr_args.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ptr_args.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ptr_args.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/mods/mod_ptr_args_caller.${SO}: ${TEST_DIR} ${TEST_DIR}/mods/mod_ptr_args_caller.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/mods/mod_ptr_args_caller.c ${CFLAGS} ${TEST_CFLAGS} \
-		-fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
-
-${TEST_DIR}/test_ptr_args${EXE}: ${TEST_DIR} ${TEST_DIR}/test_ptr_args.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_ptr_args.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/bench_dispatch${EXE}: ${TEST_DIR} ${TEST_DIR}/bench_dispatch.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/bench_dispatch.c ${CFLAGS} ${TEST_CFLAGS} -O2 \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_region_state${EXE}: ${TEST_DIR} ${TEST_DIR}/test_region_state.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_region_state.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_region_identity${EXE}: ${TEST_DIR} ${TEST_DIR}/test_region_identity.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_region_identity.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_ctx_abi${EXE}: ${TEST_DIR} ${TEST_DIR}/test_ctx_abi.c \
-		${TEST_DIR}/mods/mod_stale_ctx.${SO} ${TEST_DIR}/mods/mod_no_abi.${SO} \
-		lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_ctx_abi.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_claim_at${EXE}: ${TEST_DIR} ${TEST_DIR}/test_claim_at.c \
-		${TEST_DIR}/mods/mod_ca_root.${SO} ${TEST_DIR}/mods/mod_ca_p1.${SO} \
-		${TEST_DIR}/mods/mod_ca_p1child.${SO} ${TEST_DIR}/mods/mod_ca_p2.${SO} \
-		lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_claim_at.c ${CFLAGS} ${TEST_CFLAGS} -Itests \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_unload${EXE}: ${TEST_DIR} ${TEST_DIR}/test_unload.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_unload.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-${TEST_DIR}/test_threads${EXE}: ${TEST_DIR} ${TEST_DIR}/test_threads.c lib/libxylem.${SO}
-	${cc} -o $@ ${TEST_DIR}/test_threads.c ${CFLAGS} ${TEST_CFLAGS} \
-		${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
-
-
-
-
-
-
-
-
-
-
+TEST_LDLIBS := -lxylem ${LDLIBS-libxylem}
+
+include ttypt/include.mk
+
+CFLAGS := -Iinclude ${CFLAGS}
+
+.c.${SO}:
+	@mkdir -p ${@D}
+	${cc} -o $@ $< ${CFLAGS} ${TEST_CFLAGS} -fPIC -shared ${LDFLAGS} -lxylem ${LDLIBS-libxylem}
+
+TEST_MOD_NAMES := mod_basic mod_multi mod_void mod_bare mod_dep_provider \
+	mod_dep_consumer mod_auto mod_adder mod_multiplier mod_regionid_a \
+	mod_stale_ctx mod_no_abi mod_regionid_b mod_regionid_c mod_unload \
+	mod_unload2 mod_cascade_child mod_cascade_parent mod_claim_simple \
+	mod_cascade_deep_a mod_cascade_deep_b mod_cascade_deep_c \
+	mod_region_state mod_ptr_args mod_ptr_args_caller mod_xylast_inner \
+	mod_xylast_first mod_xylast_second mod_xylast_third mod_ca_root \
+	mod_ca_p1 mod_ca_p1child mod_ca_p2
+
+TEST_MODS := ${TEST_DIR}/test_mod.${SO} ${TEST_MOD_NAMES:%=${TEST_DIR}/mods/%.${SO}}
+${TEST_MODS}: lib/libxylem.${SO}
+
+TEST_SIMPLE_BINS := ${TEST_BINS_AUTO}
+TEST_BIN_NAMES := ${TEST_SIMPLE_NAMES} test_static_mod
+TEST_BINS := ${TEST_BIN_NAMES:%=${TEST_DIR}/%${EXE}}
+BENCH_BIN := ${TEST_DIR}/bench_dispatch${EXE}
+VALIDATION_BINS := ${TEST_BINS} ${BENCH_BIN}
+
+${TEST_SIMPLE_BINS}: lib/libxylem.${SO}
+${TEST_DIR}/test_objectpath${EXE}: ${TEST_DIR}/mods/mod_basic.${SO} ${TEST_DIR}/mods/mod_multi.${SO}
+${TEST_DIR}/test_ctx_abi${EXE}: ${TEST_DIR}/mods/mod_stale_ctx.${SO} ${TEST_DIR}/mods/mod_no_abi.${SO}
+${TEST_DIR}/test_claim_at${EXE}: ${TEST_DIR}/mods/mod_ca_root.${SO} ${TEST_DIR}/mods/mod_ca_p1.${SO} ${TEST_DIR}/mods/mod_ca_p1child.${SO} ${TEST_DIR}/mods/mod_ca_p2.${SO}
+${TEST_DIR}/test_xy_last_dispatch${EXE}: ${TEST_DIR}/mods/mod_xylast_inner.${SO} ${TEST_DIR}/mods/mod_xylast_first.${SO} ${TEST_DIR}/mods/mod_xylast_second.${SO} ${TEST_DIR}/mods/mod_xylast_third.${SO}
+
+${TEST_DIR}/bench_dispatch${EXE}: ${TEST_DIR}/bench_dispatch.c lib/libxylem.${SO}
+	@mkdir -p ${TEST_DIR}/mods
+	${cc} -o $@ ${TEST_DIR}/bench_dispatch.c ${CFLAGS} ${TEST_CFLAGS} -O2 ${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
+
+${TEST_DIR}/test_static_mod${EXE}: ${TEST_DIR}/test_static_mod.c ${TEST_DIR}/static_mod_dep.c ${TEST_DIR}/static_mod_app.c lib/libxylem.${SO}
+	@mkdir -p ${TEST_DIR}/mods
+	${cc} -c -fPIC -fvisibility=hidden -DXY_STATIC_MOD=static_dep ${CFLAGS} ${TEST_CFLAGS} \
+		-o ${TEST_DIR}/static_mod_dep.o ${TEST_DIR}/static_mod_dep.c
+	objcopy --keep-global-symbol=xy_mem_static_dep ${TEST_DIR}/static_mod_dep.o
+	${cc} -c -fPIC -fvisibility=hidden -DXY_STATIC_MOD=static_app ${CFLAGS} ${TEST_CFLAGS} \
+		-o ${TEST_DIR}/static_mod_app.o ${TEST_DIR}/static_mod_app.c
+	objcopy --keep-global-symbol=xy_mem_static_app ${TEST_DIR}/static_mod_app.o
+	${cc} -o $@ ${TEST_DIR}/test_static_mod.c ${TEST_DIR}/static_mod_dep.o ${TEST_DIR}/static_mod_app.o \
+		${CFLAGS} ${TEST_CFLAGS} ${LDFLAGS} -lxylem ${LDLIBS-libxylem} ${TEST_LDFLAGS}
 
 RUST_MANIFEST := rust/Cargo.toml
 RUST_TARGET_DIR := /tmp/xy-rust-target
-
-${TEST_DIR}/mods/mod_rust_basic.${SO}: \
-		rust/tests/mods/mod_rust_basic/src/lib.rs \
-		rust/tests/mods/mod_rust_basic/Cargo.toml \
-		rust/xylem/src/lib.rs rust/xylem-macros/src/lib.rs \
-		lib/libxylem.${SO}
-	cargo build --manifest-path ${RUST_MANIFEST} \
-		--package mod-rust-basic \
-		--target-dir ${RUST_TARGET_DIR}
-	cp ${RUST_TARGET_DIR}/debug/libmod_rust_basic.${SO} $@
-
-${TEST_DIR}/mods/mod_rust_caller.${SO}: \
-		rust/tests/mods/mod_rust_caller/src/lib.rs \
-		rust/tests/mods/mod_rust_caller/Cargo.toml \
-		rust/xylem/src/lib.rs rust/xylem-macros/src/lib.rs \
-		lib/libxylem.${SO}
-	cargo build --manifest-path ${RUST_MANIFEST} \
-		--package mod-rust-caller \
-		--target-dir ${RUST_TARGET_DIR}
-	cp ${RUST_TARGET_DIR}/debug/libmod_rust_caller.${SO} $@
-
-${TEST_DIR}/mods/mod_rust_definer.${SO}: \
-		rust/tests/mods/mod_rust_definer/src/lib.rs \
-		rust/tests/mods/mod_rust_definer/Cargo.toml \
-		rust/xylem/src/lib.rs rust/xylem-macros/src/lib.rs \
-		lib/libxylem.${SO}
-	cargo build --manifest-path ${RUST_MANIFEST} \
-		--package mod-rust-definer \
-		--target-dir ${RUST_TARGET_DIR}
-	cp ${RUST_TARGET_DIR}/debug/libmod_rust_definer.${SO} $@
-
-
-# Rust fixtures are built from cargo sources, not C; they are kept out of
-# TEST_MODS so the C gate never depends on a Rust toolchain.  `make rust-fixtures`
-# builds them, and `make rust-test` builds and runs the Rust mirror suite.
 RUST_FIXTURES := ${TEST_DIR}/mods/mod_rust_basic.${SO} \
 	${TEST_DIR}/mods/mod_rust_caller.${SO} \
 	${TEST_DIR}/mods/mod_rust_definer.${SO}
 
-TEST_MODS := ${TEST_DIR}/test_mod.${SO} \
-	${TEST_DIR}/mods/mod_basic.${SO} \
-	${TEST_DIR}/mods/mod_multi.${SO} \
-	${TEST_DIR}/mods/mod_void.${SO} \
-	${TEST_DIR}/mods/mod_bare.${SO} \
-	${TEST_DIR}/mods/mod_dep_provider.${SO} \
-	${TEST_DIR}/mods/mod_dep_consumer.${SO} \
-	${TEST_DIR}/mods/mod_auto.${SO} \
-	${TEST_DIR}/mods/mod_adder.${SO} \
-	${TEST_DIR}/mods/mod_multiplier.${SO} \
-	${TEST_DIR}/mods/mod_regionid_a.${SO} \
-	${TEST_DIR}/mods/mod_stale_ctx.${SO} \
-	${TEST_DIR}/mods/mod_no_abi.${SO} \
-	${TEST_DIR}/mods/mod_regionid_b.${SO} \
-	${TEST_DIR}/mods/mod_regionid_c.${SO} \
-	${TEST_DIR}/mods/mod_unload.${SO} \
-	${TEST_DIR}/mods/mod_unload2.${SO} \
-	${TEST_DIR}/mods/mod_cascade_child.${SO} \
-	${TEST_DIR}/mods/mod_cascade_parent.${SO} \
-	${TEST_DIR}/mods/mod_claim_simple.${SO} \
-	${TEST_DIR}/mods/mod_cascade_deep_a.${SO} \
-	${TEST_DIR}/mods/mod_cascade_deep_b.${SO} \
-	${TEST_DIR}/mods/mod_cascade_deep_c.${SO} \
-	${TEST_DIR}/mods/mod_region_state.${SO} \
-	${TEST_DIR}/mods/mod_ptr_args.${SO} \
-	${TEST_DIR}/mods/mod_ptr_args_caller.${SO} \
-	${TEST_DIR}/mods/mod_xylast_inner.${SO} \
-	${TEST_DIR}/mods/mod_xylast_first.${SO} \
-	${TEST_DIR}/mods/mod_xylast_second.${SO} \
-	${TEST_DIR}/mods/mod_xylast_third.${SO} \
-	${TEST_DIR}/mods/mod_ca_root.${SO} \
-	${TEST_DIR}/mods/mod_ca_p1.${SO} \
-	${TEST_DIR}/mods/mod_ca_p1child.${SO} \
-	${TEST_DIR}/mods/mod_ca_p2.${SO} \
-
-
-TEST_BINS := ${TEST_DIR}/test_core${EXE} \
-	${TEST_DIR}/test_errors${EXE} \
-	${TEST_DIR}/test_macros${EXE} \
-	${TEST_DIR}/test_main${EXE} \
-	${TEST_DIR}/test_deps${EXE} \
-	${TEST_DIR}/test_objectpath${EXE} \
-	${TEST_DIR}/test_auto_init${EXE} \
-	${TEST_DIR}/test_multi_call${EXE} \
-	${TEST_DIR}/test_get${EXE} \
-	${TEST_DIR}/test_unload${EXE} \
-	${TEST_DIR}/test_region_state${EXE} \
-	${TEST_DIR}/test_region_identity${EXE} \
-	${TEST_DIR}/test_ctx_abi${EXE} \
-	${TEST_DIR}/test_claim_at${EXE} \
-	${TEST_DIR}/test_ptr_args${EXE} \
-	${TEST_DIR}/test_xy_last_dispatch${EXE}
-BENCH_BIN := ${TEST_DIR}/bench_dispatch${EXE}
-VALIDATION_BINS := ${TEST_BINS} ${BENCH_BIN}
+${TEST_DIR}/mods/mod_rust_basic.${SO}: rust/tests/mods/mod_rust_basic/src/lib.rs rust/tests/mods/mod_rust_basic/Cargo.toml
+${TEST_DIR}/mods/mod_rust_caller.${SO}: rust/tests/mods/mod_rust_caller/src/lib.rs rust/tests/mods/mod_rust_caller/Cargo.toml
+${TEST_DIR}/mods/mod_rust_definer.${SO}: rust/tests/mods/mod_rust_definer/src/lib.rs rust/tests/mods/mod_rust_definer/Cargo.toml
+${RUST_FIXTURES}: rust/xylem/src/lib.rs rust/xylem-macros/src/lib.rs lib/libxylem.${SO}
+	@mkdir -p ${TEST_DIR}/mods
+	cargo build --manifest-path ${RUST_MANIFEST} \
+		--package mod-rust-${@:${TEST_DIR}/mods/mod_rust_%.${SO}=%} \
+		--target-dir ${RUST_TARGET_DIR}
+	cp ${RUST_TARGET_DIR}/debug/libmod_rust_${@:${TEST_DIR}/mods/mod_rust_%.${SO}=%}.${SO} $@
 
 test-build: lib/libxylem.${SO} ${TEST_MODS} ${VALIDATION_BINS}
 
-# Rust-side gate.  Separate from `test` because it needs a cargo toolchain,
-# which the C gate must not require.  `cargo test` inside rust/ covers the
-# mirror's own unit tests; this target builds the three cdylib fixtures.
 rust-fixtures: lib/libxylem.${SO} ${RUST_FIXTURES}
-
 rust-test: rust-fixtures
 
 bench: test-build
@@ -377,6 +106,8 @@ test-clean:
 		${TEST_DIR}/mods/mod_dep_b.so \
 		${TEST_DIR}/mods/mod_dep_c.so \
 		${TEST_DIR}/mods/mod_dep_provider.o \
+		${TEST_DIR}/static_mod_dep.o \
+		${TEST_DIR}/static_mod_app.o \
 		${TEST_MODS} \
 		${TEST_BINS} \
 		${TEST_DIR}/test_threads${EXE} \
@@ -384,20 +115,3 @@ test-clean:
 
 rust-clean:
 	rm -rf ${RUST_TARGET_DIR}
-
-# Optional Node.js & WebAssembly bindings
-NPM ?= npm
-
-npm-build:
-	@if command -v $(NPM) >/dev/null 2>&1; then \
-		(cd npm && $(NPM) run build); \
-	else \
-		echo "Skipping npm build — $(NPM) not found"; \
-	fi
-
-npm-test: npm-build
-	@if command -v $(NPM) >/dev/null 2>&1; then \
-		(cd npm && $(NPM) test); \
-	fi
-
-.PHONY: npm-build npm-test

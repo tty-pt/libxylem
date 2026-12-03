@@ -49,8 +49,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <ttypt/xy-pp.h>
-#ifndef __wasm__
-#include <ttypt/qsys.h>
+#if !defined(__wasm__) && !defined(XY_MEM_MODULE)
+#include <ttypt/stele.h>
 #else
 #ifndef WARN
 #define WARN(...) ((void)0)
@@ -167,17 +167,7 @@ typedef void (*mod_cb_t)(void);
   #define XY_MODULE_API __attribute__((visibility("default")))
 #endif
 
-#if defined(__APPLE__)
-  /**
-   * @brief Mach-O equivalent of .init_array for macOS.
-   */
-  #define AUTO_INIT __attribute__((used)) __attribute__((section("__DATA,__mod_init_func")))
-#else
-  /**
-   * @brief ELF section for initialization pointers.
-   */
-  #define AUTO_INIT __attribute__((used)) __attribute__((section(".init_array")))
-#endif
+#define AUTO_INIT __attribute__((used)) __attribute__((constructor))
 
 #define __XY_DISPATCH(retp, adapterp, argp) \
 	xy_call((retp), (adapterp), (argp))
@@ -225,6 +215,61 @@ typedef void (*mod_cb_t)(void);
 		return ret; \
 	} \
 	typedef int __xy_decl_##fname##_semicolon_eater_t
+
+#if defined(XY_STATIC_MOD) || defined(XY_STATIC_MOD_AUX)
+typedef struct xy_static_hook_ {
+	const char *name;
+	xy_adapter_t *adapter;
+	void *fn;
+	struct xy_static_hook_ *next;
+} xy_static_hook_t;
+
+#ifdef XY_STATIC_MOD
+__attribute__((visibility("hidden"))) xy_static_hook_t *xy_static_hooks_head_ = NULL;
+#else
+extern xy_static_hook_t *xy_static_hooks_head_;
+#endif
+
+static inline UNUSED void
+xy_static_hook_push_(xy_static_hook_t *node, void (*fn)(void))
+{
+	void *p = NULL;
+	memcpy(&p, &fn, sizeof(p));
+	node->fn = p;
+	node->next = xy_static_hooks_head_;
+	xy_static_hooks_head_ = node;
+}
+
+#define XY_AUTO_REG_(sym_prefix, hook_name) \
+	static xy_static_hook_t sym_prefix##_static_hook_ = { \
+		hook_name, &sym_prefix##_adapter, NULL, NULL \
+	}; \
+	AUTO_INIT static void sym_prefix##_static_reg_(void) { \
+		xy_static_hook_push_(&sym_prefix##_static_hook_, \
+		                     (void (*)(void))(sym_prefix)); \
+	} \
+	typedef int sym_prefix##_static_reg_semicolon_t
+#define XY_AUTO_REG_STATIC_(sym_prefix, hook_name) \
+	XY_AUTO_REG_(sym_prefix, hook_name)
+#elif defined(XY_MEM_MODULE)
+#define XY_AUTO_REG_(sym_prefix, hook_name) \
+	typedef int sym_prefix##_no_auto_reg_t
+#define XY_AUTO_REG_STATIC_(sym_prefix, hook_name) \
+	typedef int sym_prefix##_no_auto_reg_t
+#else
+#define XY_AUTO_REG_(sym_prefix, hook_name) \
+	AUTO_INIT \
+	void sym_prefix##_adapter_reg(void) { \
+		xy_areg(hook_name, &sym_prefix##_adapter); \
+	} \
+	void (*sym_prefix##_adapter_reg_p)(void) = sym_prefix##_adapter_reg
+#define XY_AUTO_REG_STATIC_(sym_prefix, hook_name) \
+	AUTO_INIT \
+	static void sym_prefix##_adapter_reg(void) { \
+		xy_areg(hook_name, &sym_prefix##_adapter); \
+	} \
+	void (*sym_prefix##_adapter_reg_p)(void) = sym_prefix##_adapter_reg
+#endif
 
 /**
  * @brief Define the canonical adapter for a normal-function hook.
@@ -277,11 +322,7 @@ typedef void (*mod_cb_t)(void);
 		.call = &fname##_adapter_call, \
 		.hook_id = -1, \
 	}; \
-	void fname##_adapter_reg(void) { \
-		xy_areg(XSTR(fname), &fname##_adapter); \
-	} \
-	AUTO_INIT \
-	void (*fname##_adapter_reg_p)(void) = fname##_adapter_reg
+	XY_AUTO_REG_(fname, XSTR(fname))
 
 /**
  * @brief Define a module listener implementation for a hook.
@@ -342,11 +383,7 @@ typedef void (*mod_cb_t)(void);
 		.call = &fname##_adapter_call, \
 		.hook_id = -1, \
 	}; \
-	void fname##_adapter_reg(void) { \
-		xy_areg(XSTR(fname), &fname##_adapter); \
-	} \
-	AUTO_INIT \
-	void (*fname##_adapter_reg_p)(void) = fname##_adapter_reg; \
+	XY_AUTO_REG_(fname, XSTR(fname)); \
 	ftype fname(XY_FA(__VA_ARGS__))
 
 /**
@@ -386,11 +423,7 @@ typedef void (*mod_cb_t)(void);
 		.call = &fname##_##tag##_adapter_call, \
 		.hook_id = -1, \
 	}; \
-	static void fname##_##tag##_adapter_reg(void) { \
-		xy_areg(XSTR(fname), &fname##_##tag##_adapter); \
-	} \
-	AUTO_INIT \
-	void (*fname##_##tag##_adapter_reg_p)(void) = fname##_##tag##_adapter_reg; \
+	XY_AUTO_REG_STATIC_(fname##_##tag, XSTR(fname)); \
 	static ftype fname##_##tag(XY_FA(__VA_ARGS__))
 
 /**
@@ -879,5 +912,105 @@ void xy_self_init_ctx(struct xy_ctx *ctx);
  * @return @ref XY_CTX_ABI_DESC as compiled into the calling module.
  */
 uint64_t xy_ctx_abi(void);
+
+/* -------------------------------------------------------------------------
+ * Generic in-memory / statically-hosted module registration
+ *
+ * Loads a module whose code already resides in memory (without dlopen/dlsym)
+ * into the caller's current region, reusing region isolation, xy_deny,
+ * xy_unload, and xy_shutdown.  Does not alter struct xy_ctx (ABI v3).
+ * ------------------------------------------------------------------------- */
+typedef int  xy_mem_bind_ctx_fn_t(struct xy_ctx *mod_ctx, uint64_t mod_abi);
+typedef int  xy_mem_bind_hook_fn_t(const char *name, xy_adapter_t *adapter, void *fn);
+typedef int  xy_mem_unload_fn_t(void);
+typedef void xy_mem_set_unload_fn_t(xy_mem_unload_fn_t *fn);
+typedef void xy_mem_set_rstate_fn_t(size_t size, void (*cleanup)(void *));
+typedef void xy_mem_release_fn_t(void *ud);
+
+typedef struct xy_mem_reg {
+	xy_mem_bind_ctx_fn_t   *bind_ctx;
+	xy_mem_bind_hook_fn_t  *bind_hook;
+	xy_mem_set_unload_fn_t *set_unload;
+	xy_mem_set_rstate_fn_t *set_region_state;
+} xy_mem_reg_t;
+
+typedef int xy_mem_entry_fn_t(const xy_mem_reg_t *reg);
+
+typedef struct xy_mem_mod {
+	const char          *name;       /* logical module name (for xy_unload / xy_deny) */
+	const void          *addr_lo;    /* inclusive code/data range start (optional) */
+	const void          *addr_hi;    /* exclusive code/data range end (optional) */
+	xy_mem_entry_fn_t   *entry;      /* module install entry point */
+	xy_mem_release_fn_t *release;    /* invoked after unload & trampoline release */
+	void                *ud;         /* opaque pointer passed to release(ud) */
+} xy_mem_mod_t;
+
+/**
+ * @brief Load an in-memory module into the caller's current region.
+ *
+ * On XY_OK, libxylem takes ownership of releasing the backing memory via
+ * desc->release(desc->ud) when the module is unloaded via xy_unload(desc->name)
+ * or xy_shutdown().  On any error, desc->release is NOT invoked.
+ */
+int xy_load_mem(const xy_mem_mod_t *desc);
+
+/**
+ * @brief Register a statically linked in-memory module descriptor for lazy
+ *        resolution by xy_load().
+ *
+ * When a host registers static modules with xy_register_mem_mod(), subsequent
+ * xy_load() calls matching desc->name (exact or logical basename) resolve via
+ * xy_load_mem(desc) without invoking dlopen().  Idempotent and preserved across
+ * xy_shutdown() so embedded hosts can restart cleanly.
+ */
+int xy_register_mem_mod(const xy_mem_mod_t *desc);
+
+#ifdef XY_STATIC_MOD
+#define XY_STATIC_CAT2_(a, b) a##b
+#define XY_STATIC_CAT_(a, b)  XY_STATIC_CAT2_(a, b)
+#define XY_STATIC_STR2_(x)    #x
+#define XY_STATIC_STR_(x)     XY_STATIC_STR2_(x)
+
+static int (*xy_static_ctx_binder_)(const xy_mem_reg_t *) = NULL;
+static struct xy_ctx xy_static_fallback_ctx_;
+extern void xy_static_install_(void) __attribute__((weak));
+
+static int
+xy_static_entry_(const xy_mem_reg_t *reg)
+{
+	int rc;
+
+	if (!reg || !reg->bind_ctx || !reg->bind_hook)
+		return XY_ERR_INVALID;
+	if (xy_static_ctx_binder_) {
+		rc = xy_static_ctx_binder_(reg);
+		if (rc != XY_OK)
+			return rc;
+	} else {
+		rc = reg->bind_ctx(&xy_static_fallback_ctx_, XY_CTX_ABI_DESC);
+		if (rc != XY_OK)
+			return rc;
+	}
+	for (xy_static_hook_t *h = xy_static_hooks_head_; h; h = h->next) {
+		rc = reg->bind_hook(h->name, h->adapter, h->fn);
+		if (rc != XY_OK)
+			return rc;
+	}
+	if (xy_static_install_)
+		xy_static_install_();
+	return XY_OK;
+}
+
+#ifndef XY_STATIC_MOD_NAME
+#define XY_STATIC_MOD_NAME XY_STATIC_STR_(XY_STATIC_MOD)
+#endif
+
+XY_MODULE_API const xy_mem_mod_t XY_STATIC_CAT_(xy_mem_, XY_STATIC_MOD) = {
+	.name = XY_STATIC_MOD_NAME,
+	.entry = xy_static_entry_,
+};
+
+#define xy_install xy_static_install_
+#endif
 
 #endif

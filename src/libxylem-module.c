@@ -49,6 +49,78 @@ void _xy_init(void *ptr, const char *fname,
 	ctx->reload           = xy_reload;
 }
 
+static const xy_mem_mod_t **xy_static_registry = NULL;
+static size_t xy_static_registry_len = 0;
+static size_t xy_static_registry_cap = 0;
+
+static const char *
+xy_logical_basename(const char *fname, char *buf, size_t cap)
+{
+	if (!fname || !fname[0])
+		return "";
+	const char *slash = strrchr(fname, '/');
+	const char *base = (slash && slash[1]) ? (slash + 1) : fname;
+	size_t len = strlen(base);
+	if (len > 3 && strcmp(base + len - 3, ".so") == 0)
+		len -= 3;
+	else if (len > 6 && strcmp(base + len - 6, ".dylib") == 0)
+		len -= 6;
+	else if (len > 4 && strcmp(base + len - 4, ".dll") == 0)
+		len -= 4;
+	if (len >= cap)
+		len = cap - 1;
+	memcpy(buf, base, len);
+	buf[len] = '\0';
+	return buf;
+}
+
+static const xy_mem_mod_t *
+xy_find_registered_mem_mod(const char *fname)
+{
+	if (!fname || !fname[0] || xy_static_registry_len == 0)
+		return NULL;
+	char base[256];
+	xy_logical_basename(fname, base, sizeof(base));
+	for (size_t i = 0; i < xy_static_registry_len; i++) {
+		const xy_mem_mod_t *d = xy_static_registry[i];
+		if (!d || !d->name)
+			continue;
+		if (strcmp(d->name, fname) == 0 || strcmp(d->name, base) == 0)
+			return d;
+	}
+	return NULL;
+}
+
+int
+xy_register_mem_mod(const xy_mem_mod_t *desc)
+{
+	if (!desc || !desc->name || !desc->name[0] || !desc->entry) {
+		XY_SET_ERR(XY_ERR_INVALID);
+		return XY_ERR_INVALID;
+	}
+	for (size_t i = 0; i < xy_static_registry_len; i++) {
+		if (xy_static_registry[i] == desc ||
+		    strcmp(xy_static_registry[i]->name, desc->name) == 0) {
+			xy_static_registry[i] = desc;
+			XY_SET_ERR(XY_OK);
+			return XY_OK;
+		}
+	}
+	if (xy_static_registry_len == xy_static_registry_cap) {
+		size_t new_cap = xy_static_registry_cap ? xy_static_registry_cap * 2 : 16;
+		const xy_mem_mod_t **tmp = realloc(xy_static_registry, new_cap * sizeof(*tmp));
+		if (!tmp) {
+			XY_SET_ERR(XY_ERR_INVALID);
+			return XY_ERR_INVALID;
+		}
+		xy_static_registry = tmp;
+		xy_static_registry_cap = new_cap;
+	}
+	xy_static_registry[xy_static_registry_len++] = desc;
+	XY_SET_ERR(XY_OK);
+	return XY_OK;
+}
+
 int _mod_load(char *fname) {
 	xy_load_txn_t tx = {
 		.inherited_region_id   = xy_current_region_id,
@@ -57,6 +129,24 @@ int _mod_load(char *fname) {
 	int ret = XY_OK;
 
 	_dbg("_mod_load: called\n");
+	{
+		extern int xy_reloading;
+		if (!xy_reloading) {
+			const xy_mem_mod_t *mem_desc = xy_find_registered_mem_mod(fname);
+			if (mem_desc) {
+				xy_lookup_result_t lr = module_lookup_from_fname(
+					mem_desc->name, tx.inherited_region_id, tx.inherited_region_plen);
+				if (lr.err == XY_OK && lr.entry) {
+					lr.entry->refcount++;
+					module_lookup_result_free(&lr);
+					return XY_OK;
+				}
+				module_lookup_result_free(&lr);
+				return xy_load_mem(mem_desc);
+			}
+		}
+	}
+
 	ret = mod_load_open_handle(&tx, fname);
 	if (ret != XY_OK) {
 		XY_SET_ERR(ret);
@@ -213,10 +303,8 @@ _mod_unload(char *fname, uint64_t region_id, uint8_t plen)
 
 	xy_mod_count--;
 
-	/* dlclose balances the dlopen refcount.  Because we load with RTLD_NODELETE
-	 * the library is NOT physically removed from the address space — that is by
-	 * design (adapter objects in .data sections stay valid for sica_hd).  The
-	 * logical module entry has been removed above; the .so stays mapped. */
+	/* Release any hook dispatch trampolines owned by this object, then
+	 * dlclose so the OS can unmap the module when its refcount reaches 0. */
 	module_free_entry(entry, 1);
 	return XY_OK;
 }
@@ -296,6 +384,215 @@ int xy_reload(char *fname) {
 
 	module_region_detach(new_entry);
 	module_region_insert_after(re, new_entry, insert_after);
+
+	XY_SET_ERR(XY_OK);
+	return XY_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Generic in-memory module loader (xy_load_mem)
+ * ------------------------------------------------------------------------- */
+
+static int
+mem_ensure_adapter_calls_cap(xy_mod_entry_t *me, int needed)
+{
+	if (!me || needed <= me->adapter_calls_cap)
+		return 0;
+	void (**tmp)(void *, void *, void *) = realloc(
+		me->adapter_calls, (size_t)needed * sizeof(*tmp));
+	if (unlikely(!tmp))
+		return -1;
+	for (int i = me->adapter_calls_cap; i < needed; i++)
+		tmp[i] = NULL;
+	me->adapter_calls = tmp;
+	me->adapter_calls_cap = needed;
+	return 0;
+}
+
+static int
+xy_mem_bind_ctx_cb(struct xy_ctx *mod_ctx, uint64_t mod_abi)
+{
+	xy_mod_entry_t *me = xy_loading_mod;
+	if (!me || !me->is_mem_mod || !mod_ctx)
+		return XY_ERR_INVALID;
+	if (mod_abi != XY_CTX_ABI_DESC) {
+		XY_SET_ERR(XY_ERR_ABI);
+		return XY_ERR_ABI;
+	}
+	_xy_init(mod_ctx, me->mem_name ? me->mem_name : me->load_path, me->region_id);
+	me->ctx = (xy_t *)mod_ctx;
+	return XY_OK;
+}
+
+static int
+xy_mem_bind_hook_cb(const char *name, xy_adapter_t *adapter, void *fn)
+{
+	xy_mod_entry_t *me = xy_loading_mod;
+	if (!me || !me->is_mem_mod || !name || !adapter || !fn)
+		return XY_ERR_INVALID;
+
+	if (xy_areg((char *)name, adapter) == XY_INVALID)
+		return XY_GET_ERR();
+
+	int hook_id = adapter->hook_id;
+	if (hook_id < 0)
+		return XY_ERR_INVALID;
+
+	if (module_ensure_fn_cache_cap(me, hook_id + 16) < 0 ||
+	    mem_ensure_adapter_calls_cap(me, hook_id + 16) < 0)
+		return XY_ERR_INVALID;
+
+	me->fn_cache[hook_id] = fn;
+	me->adapter_calls[hook_id] = adapter->call;
+	module_mark_hook_implemented(me, hook_id);
+
+	if (me->region_entry)
+		region_dispatch_gen_bump(me->region_entry);
+	return XY_OK;
+}
+
+static void
+xy_mem_set_unload_cb(xy_mem_unload_fn_t *fn)
+{
+	xy_mod_entry_t *me = xy_loading_mod;
+	if (me && me->is_mem_mod)
+		me->mem_uninstall = fn;
+}
+
+static void
+xy_mem_set_rstate_cb(size_t size, void (*cleanup)(void *))
+{
+	xy_mod_entry_t *me = xy_loading_mod;
+	if (!me || !me->is_mem_mod || size == 0)
+		return;
+	if (me->region_state) {
+		free(me->region_state);
+		me->region_state = NULL;
+	}
+	me->region_state = calloc(1, size);
+	me->mem_region_cleanup = cleanup;
+	if (me->ctx)
+		me->ctx->region_state = me->region_state;
+}
+
+int
+xy_load_mem(const xy_mem_mod_t *desc)
+{
+	int enter_ret = xy_runtime_ensure();
+	if (enter_ret != XY_OK) {
+		XY_SET_ERR(enter_ret);
+		return enter_ret;
+	}
+	if (!desc || !desc->name || !desc->name[0] || !desc->entry) {
+		XY_SET_ERR(XY_ERR_INVALID);
+		return XY_ERR_INVALID;
+	}
+
+	uint64_t region_id = xy_current_region_id;
+	uint8_t  region_plen = region_current_plen();
+
+	xy_lookup_result_t lookup = module_lookup_from_fname(desc->name,
+	                                                    region_id, region_plen);
+	if (lookup.err != XY_OK || !lookup.load_path || !lookup.key) {
+		int err = lookup.err != XY_OK ? lookup.err : XY_ERR_INVALID;
+		module_lookup_result_free(&lookup);
+		XY_SET_ERR(err);
+		return err;
+	}
+	if (lookup.entry) {
+		/* Already loaded in this region — refuse duplicate ownership. */
+		module_lookup_result_free(&lookup);
+		XY_SET_ERR(XY_ERR_EPERM);
+		return XY_ERR_EPERM;
+	}
+
+	xy_region_entry_t *re = region_lookup(region_id, region_plen);
+	if (!re) {
+		module_lookup_result_free(&lookup);
+		XY_SET_ERR(XY_ERR_NOTFOUND);
+		return XY_ERR_NOTFOUND;
+	}
+
+	/* Respect ancestor XY_DENY_MODULE policies at load time too. */
+	const char *interned = module_path_intern(lookup.load_path);
+	lookup.load_path = NULL;
+	if (!interned) {
+		module_lookup_result_free(&lookup);
+		XY_SET_ERR(XY_ERR_INVALID);
+		return XY_ERR_INVALID;
+	}
+
+	char *mem_name = strdup(desc->name);
+	xy_mod_entry_t *me = calloc(1, sizeof(*me));
+	if (!mem_name || !me) {
+		free(mem_name);
+		free(me);
+		module_lookup_result_free(&lookup);
+		XY_SET_ERR(XY_ERR_INVALID);
+		return XY_ERR_INVALID;
+	}
+
+	me->is_mem_mod    = 1;
+	me->mem_lo        = (uintptr_t)desc->addr_lo;
+	me->mem_hi        = (uintptr_t)desc->addr_hi;
+	me->mem_name      = mem_name;
+	me->mem_release   = desc->release;
+	me->mem_ud        = desc->ud;
+	me->region_id     = region_id;
+	me->region_plen   = region_plen;
+	me->refcount      = 1;
+	me->parent_entry  = xy_loading_mod;
+	me->mod_key       = lookup.key;
+	me->load_path     = interned;
+	lookup.key        = NULL;
+	module_lookup_result_free(&lookup);
+
+	corm_put(mod_hd, me->mod_key, &me);
+	{
+		xy_region_key_t rk;
+		region_key(&rk, me->region_id, me->region_plen);
+		corm_put(mod_by_region_hd, &rk, &me);
+	}
+	module_region_append(re, me);
+	xy_mod_count++;
+
+	xy_mem_reg_t reg = {
+		.bind_ctx         = xy_mem_bind_ctx_cb,
+		.bind_hook        = xy_mem_bind_hook_cb,
+		.set_unload       = xy_mem_set_unload_cb,
+		.set_region_state = xy_mem_set_rstate_cb,
+	};
+
+	uint64_t prev_rid = xy_current_region_id;
+	xy_region_entry_t *prev_re = xy_current_region_entry;
+	xy_mod_entry_t *prev_loading = xy_loading_mod;
+
+	set_current_region(region_id, re);
+	xy_loading_mod = me;
+	int ret = desc->entry(&reg);
+	xy_loading_mod = prev_loading;
+	set_current_region(prev_rid, prev_re);
+
+	if (ret == XY_OK && !me->ctx)
+		ret = XY_ERR_INVALID;
+
+	if (ret != XY_OK) {
+		/* Roll back cleanly without invoking desc->release (caller retains ownership). */
+		me->mem_release   = NULL;
+		me->mem_uninstall = NULL;
+		xy_hooks_release_module(me);
+		module_region_detach(me);
+		{
+			xy_region_key_t rk;
+			region_key(&rk, me->region_id, me->region_plen);
+			corm_del(mod_by_region_hd, &rk);
+		}
+		corm_del(mod_hd, me->mod_key);
+		xy_mod_count--;
+		module_free_entry(me, 0);
+		XY_SET_ERR(ret);
+		return ret;
+	}
 
 	XY_SET_ERR(XY_OK);
 	return XY_OK;
