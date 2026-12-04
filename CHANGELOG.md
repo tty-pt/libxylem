@@ -1,3 +1,9 @@
+## [1.9.4] - 2026-12-04
+
+### Fixed
+- **Win64 `XY_MODULE_API` Declaration Parity (`include/ttypt/xy.h`, `npm/include/ttypt/xy.h`)**:
+  - Matched `XY_MODULE_API` linkage on the `xy_ctx_abi()` declaration for Windows PE/COFF DLL builds (`ff70c45`) and synchronized `npm/include/ttypt/xy.h`.
+
 ## [1.9.3] - 2026-12-02
 
 ### Fixed

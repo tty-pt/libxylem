@@ -5,6 +5,6 @@ includedir=${prefix}/include
 
 Name: xylemlib
 Description: Modding and extensibility library
-Version: 1.9.3
+Version: 1.9.4
 Libs: -L${libdir} -lxylem -lstele -lcorm
 Cflags: -I${includedir}

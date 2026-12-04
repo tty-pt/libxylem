@@ -911,7 +911,7 @@ void xy_self_init_ctx(struct xy_ctx *ctx);
  *
  * @return @ref XY_CTX_ABI_DESC as compiled into the calling module.
  */
-uint64_t xy_ctx_abi(void);
+XY_MODULE_API uint64_t xy_ctx_abi(void);
 
 /* -------------------------------------------------------------------------
  * Generic in-memory / statically-hosted module registration

@@ -1,6 +1,6 @@
 {
   "name": "@tty-pt/xylem",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "type": "module",
   "description": "Universal Node.js and Browser bindings for libxylem dynamic module hook and event bus",
   "main": "dist/index.js",
